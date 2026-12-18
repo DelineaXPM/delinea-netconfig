@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `check`: each failed probe now has a one-line reading of what it likely means, such as "the port is open but the TLS request got no reply; likely SSL inspection, IPS or a hostname-based firewall rule".
+- `check`: a new "Action required" section groups the failures by cause. For each cause it lists the affected endpoints, explains what the failure means and says what the network team should do.
+- `check`: a TLS timeout, a connection closed during the handshake, a handshake alert, and a non-TLS reply are now reported separately. Refused, timed-out and unreachable TCP connections are also told apart.
+- `check`: lines now show the IP address the connection was made to. Successful handshakes show the negotiated TLS version and cipher. Untrusted or mismatched certificates show their subject and issuer, so an inspection CA can be recognized.
+
+### Changed
+- `check`: a DNS failure no longer repeats its explanation on each TCP line it caused.
+- `check`: durations of a second or more are shown in seconds.
+
 ## [1.9.1] - 2026-05-15
 
 ### Fixed

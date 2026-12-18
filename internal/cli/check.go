@@ -11,6 +11,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/DelineaXPM/delinea-netconfig/internal/connchk"
 	"github.com/DelineaXPM/delinea-netconfig/internal/fetcher"
@@ -169,6 +170,8 @@ func runCheck(cmd *cobra.Command, args []string) error {
 
 	renderResults(out, results)
 	renderSummary(out, summary, opts.InsecureSkipVerify)
+	renderActionRequired(out, connchk.CollectFailures(results))
+	renderResult(out, summary)
 
 	if connchk.HasFailures(summary) {
 		return ErrProbesFailed
@@ -247,11 +250,13 @@ func renderResults(out io.Writer, results []connchk.ProbeResult) {
 func renderTarget(out io.Writer, r connchk.ProbeResult) {
 	fmt.Fprintf(out, "  %s\n", r.Target)
 
+	dnsFailed := r.DNS.Status == connchk.StatusFail
 	switch r.DNS.Status {
 	case connchk.StatusOK:
 		fmt.Fprintf(out, "    ✓ DNS: %s   (%s)\n", strings.Join(r.DNS.Addresses, ", "), formatDuration(r.DNS.Duration))
 	case connchk.StatusFail:
 		fmt.Fprintf(out, "    ✗ DNS: %s\n", r.DNS.Err)
+		renderHint(out, r.DNS.Kind)
 	case connchk.StatusSkipped:
 		addr := strings.Join(r.DNS.Addresses, ", ")
 		fmt.Fprintf(out, "    – DNS: %s (IP literal)\n", addr)
@@ -260,26 +265,54 @@ func renderTarget(out io.Writer, r connchk.ProbeResult) {
 	for _, tcp := range r.TCP {
 		switch tcp.Status {
 		case connchk.StatusOK:
-			fmt.Fprintf(out, "    ✓ TCP %d reachable   (%s)\n", tcp.Port, formatDuration(tcp.Duration))
+			via := ""
+			if tcp.RemoteIP != "" && tcp.RemoteIP != r.Target {
+				via = " via " + tcp.RemoteIP
+			}
+			fmt.Fprintf(out, "    ✓ TCP %d reachable%s   (%s)\n", tcp.Port, via, formatDuration(tcp.Duration))
 		case connchk.StatusFail:
 			fmt.Fprintf(out, "    ✗ TCP %d BLOCKED: %s\n", tcp.Port, tcp.Err)
+			// A failed DNS lookup is what made the dial fail; its hint
+			// already says what to do.
+			if !dnsFailed {
+				renderHint(out, tcp.Kind)
+			}
 		}
 
 		if tcp.TLS == nil {
 			continue
 		}
+		cert := ""
+		if tcp.TLS.CertSubject != "" {
+			cert = fmt.Sprintf("cert: %s (issuer: %s)", tcp.TLS.CertSubject, tcp.TLS.CertIssuer)
+		}
 		switch tcp.TLS.Status {
 		case connchk.StatusOK:
-			cert := ""
-			if tcp.TLS.CertSubject != "" {
-				cert = fmt.Sprintf("   cert: %s (issuer: %s)", tcp.TLS.CertSubject, tcp.TLS.CertIssuer)
+			proto := ""
+			if tcp.TLS.Version != "" {
+				proto = fmt.Sprintf(" (%s, %s)", tcp.TLS.Version, tcp.TLS.CipherSuite)
 			}
-			fmt.Fprintf(out, "    ✓ TLS %d handshake OK   (%s)%s\n", tcp.Port, formatDuration(tcp.TLS.Duration), cert)
+			if cert != "" {
+				cert = "   " + cert
+			}
+			fmt.Fprintf(out, "    ✓ TLS %d handshake OK%s   (%s)%s\n", tcp.Port, proto, formatDuration(tcp.TLS.Duration), cert)
 		case connchk.StatusFail:
-			fmt.Fprintf(out, "    ✗ TLS %d FAILED: %s\n", tcp.Port, tcp.TLS.Err)
+			fmt.Fprintf(out, "    ✗ TLS %d FAILED after %s: %s\n", tcp.Port, formatDuration(tcp.TLS.Duration), tcp.TLS.Err)
+			if cert != "" {
+				fmt.Fprintf(out, "      presented %s\n", cert)
+			}
+			renderHint(out, tcp.TLS.Kind)
 		case connchk.StatusSkipped:
 			fmt.Fprintf(out, "    ⚠ TLS %d: %s\n", tcp.Port, tcp.TLS.Err)
 		}
+	}
+}
+
+// renderHint prints the one-line reading of a failure under the probe line.
+// The full explanation is printed once per kind in "Action required".
+func renderHint(out io.Writer, kind connchk.FailureKind) {
+	if g, ok := connchk.GuidanceFor(kind); ok {
+		fmt.Fprintf(out, "      → %s\n", g.Hint)
 	}
 }
 
@@ -292,16 +325,99 @@ func renderSummary(out io.Writer, s connchk.Summary, insecure bool) {
 	if insecure {
 		fmt.Fprintln(out, "  Note: TLS certificate validation was disabled (--insecure).")
 	}
+}
+
+// renderActionRequired explains each kind of failure once, lists the
+// endpoints it affects, and says what the network team should do. It prints
+// nothing when nothing failed.
+func renderActionRequired(out io.Writer, failures []connchk.Failure) {
+	if len(failures) == 0 {
+		return
+	}
+
+	byKind := make(map[connchk.FailureKind][]connchk.Failure)
+	for _, f := range failures {
+		byKind[f.Kind] = append(byKind[f.Kind], f)
+	}
+
+	fmt.Fprintln(out, "\n=== Action required ===")
+	n := 0
+	for _, kind := range connchk.KindOrder() {
+		affected := byKind[kind]
+		g, ok := connchk.GuidanceFor(kind)
+		if len(affected) == 0 || !ok {
+			continue
+		}
+		n++
+		fmt.Fprintln(out)
+		writeWrapped(out, g.Title, fmt.Sprintf("%d. ", n), "   ")
+		fmt.Fprintln(out, "   Affected:")
+		for _, f := range affected {
+			fmt.Fprintf(out, "     %s\n", formatEndpoint(f))
+		}
+		fmt.Fprintln(out, "   What this means:")
+		writeWrapped(out, g.Meaning, "     ", "     ")
+		fmt.Fprintln(out, "   What to do:")
+		for _, action := range g.Actions {
+			writeWrapped(out, action, "     • ", "       ")
+		}
+	}
+
+	fmt.Fprintln(out)
+	writeWrapped(out,
+		"If you contact Delinea support, include this whole output, the public (egress) IP address of this machine, "+
+			"and the firewall or proxy rule that matched the hostnames above.",
+		"", "")
+}
+
+func renderResult(out io.Writer, s connchk.Summary) {
 	if connchk.HasFailures(s) {
-		fmt.Fprintln(out, "\nResult: ✗ one or more probes failed — see the report above for details.")
+		fmt.Fprintln(out, "\nResult: ✗ one or more probes failed — see \"Action required\" above.")
 	} else {
 		fmt.Fprintln(out, "\nResult: ✓ all probes succeeded.")
 	}
 }
 
+func formatEndpoint(f connchk.Failure) string {
+	if f.Port == 0 {
+		return f.Target
+	}
+	endpoint := fmt.Sprintf("%s:%d", f.Target, f.Port)
+	if f.RemoteIP != "" && f.RemoteIP != f.Target {
+		endpoint += fmt.Sprintf("   (connected to %s)", f.RemoteIP)
+	}
+	return endpoint
+}
+
+// wrapWidth is the column text is wrapped at in the "Action required"
+// section, so it stays readable in a terminal and when pasted into email.
+const wrapWidth = 80
+
+// writeWrapped writes text word-wrapped at wrapWidth, starting the first line
+// with first and every following line with rest.
+func writeWrapped(out io.Writer, text, first, rest string) {
+	line := first
+	empty := true
+	for _, word := range strings.Fields(text) {
+		if !empty && utf8.RuneCountInString(line)+1+utf8.RuneCountInString(word) > wrapWidth {
+			fmt.Fprintln(out, line)
+			line, empty = rest, true
+		}
+		if !empty {
+			line += " "
+		}
+		line += word
+		empty = false
+	}
+	fmt.Fprintln(out, line)
+}
+
 func formatDuration(d time.Duration) string {
 	if d < time.Millisecond {
 		return fmt.Sprintf("%dµs", d.Microseconds())
+	}
+	if d >= time.Second {
+		return fmt.Sprintf("%.1fs", d.Seconds())
 	}
 	return fmt.Sprintf("%dms", d.Milliseconds())
 }
