@@ -287,6 +287,19 @@ For each unique hostname or IP the command runs three probes:
 
 CIDR ranges and values still containing `<tenant>` are skipped automatically. The process exits non-zero when any probe fails, so the command is safe to use in firewall-validation scripts and CI pipelines.
 
+When a probe fails, its line is followed by a one-line reading of the likely cause. After the summary, an **Action required** section explains each cause once: which endpoints it affects, what it means, and what the network team should do. The most common causes are:
+
+| What the check shows | Likely cause |
+|---|---|
+| DNS fails | The internal resolver or DNS filtering does not resolve the public name |
+| TCP refused or no reply | A firewall rule rejects or drops the destination or port |
+| TCP OK, then TLS gets no reply | A device that filters by hostname (SNI) holds or drops the request: SSL inspection, IPS or an application-aware firewall rule. A passing TCP check does not prove the traffic is allowed |
+| TCP OK, then the connection closes during TLS | A firewall or IPS rejects the request by hostname |
+| Certificate not trusted | An SSL inspection proxy re-signs the traffic; the issuer shown is its CA |
+| Certificate for a different name | A proxy, block page or wrong DNS entry answers for the hostname |
+
+Delinea hostnames sit behind addresses that can change, so allow them by name (FQDN) rather than by IP address.
+
 Common flags:
 
 ```

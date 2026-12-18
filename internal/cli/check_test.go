@@ -9,9 +9,12 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
+	"github.com/DelineaXPM/delinea-netconfig/internal/connchk"
 	"github.com/DelineaXPM/delinea-netconfig/pkg/types"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -148,6 +151,67 @@ func TestRunCheckRejectsInvalidFlags(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "no entries match service id")
 	})
+}
+
+func TestRenderActionRequired(t *testing.T) {
+	var out bytes.Buffer
+	renderActionRequired(&out, []connchk.Failure{
+		{Kind: connchk.KindTLSNoResponse, Target: "downloads.example.com", Port: 443, RemoteIP: "203.0.113.7"},
+		{Kind: connchk.KindDNSNotFound, Target: "nodns.example.com"},
+		{Kind: connchk.KindTLSNoResponse, Target: "tenant.example.com", Port: 443, RemoteIP: "203.0.113.8"},
+	})
+	got := out.String()
+
+	assert.Contains(t, got, "=== Action required ===")
+	assert.Contains(t, got, "1. DNS: hostname does not resolve\n", "DNS comes first, along the connection path")
+	assert.Contains(t, got, "2. TLS: no reply after the connection opened", "both stalled hosts share one explanation")
+	assert.Equal(t, 1, strings.Count(got, "TLS: no reply after the connection opened"))
+	assert.Contains(t, got, "downloads.example.com:443   (connected to 203.0.113.7)")
+	assert.Contains(t, got, "tenant.example.com:443   (connected to 203.0.113.8)")
+	assert.Contains(t, got, "     nodns.example.com\n")
+	assert.Contains(t, got, "What this means:")
+	assert.Contains(t, got, "What to do:")
+	assert.Contains(t, got, "public (egress)")
+
+	for _, line := range strings.Split(got, "\n") {
+		assert.LessOrEqualf(t, utf8.RuneCountInString(line), wrapWidth, "line too long: %q", line)
+	}
+}
+
+func TestRenderActionRequiredPrintsNothingWithoutFailures(t *testing.T) {
+	var out bytes.Buffer
+	renderActionRequired(&out, nil)
+	assert.Empty(t, out.String())
+}
+
+func TestRenderTargetShowsHintAndConnectedIP(t *testing.T) {
+	var out bytes.Buffer
+	renderTarget(&out, connchk.ProbeResult{
+		Target:     "downloads.example.com",
+		IsHostname: true,
+		DNS:        connchk.DNSProbe{Status: connchk.StatusOK, Addresses: []string{"203.0.113.7", "2001:db8::7"}},
+		TCP: []connchk.TCPProbe{{
+			Port: 443, Status: connchk.StatusOK, RemoteIP: "203.0.113.7",
+			TLS: &connchk.TLSProbe{Status: connchk.StatusFail, Kind: connchk.KindTLSNoResponse, Err: "TLS handshake timed out", Duration: 5 * time.Second},
+		}},
+	})
+	got := out.String()
+	hint, _ := connchk.GuidanceFor(connchk.KindTLSNoResponse)
+
+	assert.Contains(t, got, "✓ TCP 443 reachable via 203.0.113.7")
+	assert.Contains(t, got, "✗ TLS 443 FAILED after 5.0s: TLS handshake timed out")
+	assert.Contains(t, got, "→ "+hint.Hint)
+}
+
+func TestRenderTargetDoesNotRepeatHintForDNSFailure(t *testing.T) {
+	var out bytes.Buffer
+	renderTarget(&out, connchk.ProbeResult{
+		Target:     "nodns.example.com",
+		IsHostname: true,
+		DNS:        connchk.DNSProbe{Status: connchk.StatusFail, Kind: connchk.KindDNSNotFound, Err: "no such host"},
+		TCP:        []connchk.TCPProbe{{Port: 443, Status: connchk.StatusFail, Kind: connchk.KindDNSNotFound, Err: "no such host"}},
+	})
+	assert.Equal(t, 1, strings.Count(out.String(), "→ "))
 }
 
 func TestErrProbesFailedIsSentinel(t *testing.T) {

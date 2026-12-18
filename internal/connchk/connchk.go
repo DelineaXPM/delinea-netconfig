@@ -95,6 +95,7 @@ type ProbeResult struct {
 // For IP literals the status is StatusSkipped and Addresses holds the literal.
 type DNSProbe struct {
 	Status    ProbeStatus
+	Kind      FailureKind // set when Status is StatusFail
 	Addresses []string
 	Err       string
 	Duration  time.Duration
@@ -106,19 +107,27 @@ type DNSProbe struct {
 type TCPProbe struct {
 	Port     int
 	Status   ProbeStatus
+	Kind     FailureKind // set when Status is StatusFail
 	Err      string
 	Duration time.Duration
+	// RemoteIP is the address the connection was made to. DNS can return
+	// several addresses (IPv4 and IPv6); this is the one firewall logs show.
+	RemoteIP string
 	TLS      *TLSProbe // nil when no TLS handshake was attempted
 }
 
 // TLSProbe is the result of a TLS handshake. CertSubject and CertIssuer come
-// from the leaf certificate when the handshake succeeded. CertSubject falls
-// back to the first SAN DNS name when the leaf has an empty CommonName, which
-// is common for modern (Azure, Let's Encrypt) certificates.
+// from the leaf certificate when the handshake succeeded, or from the rejected
+// certificate when it was untrusted or issued for another name. CertSubject
+// falls back to the first SAN DNS name when the leaf has an empty CommonName,
+// which is common for modern (Azure, Let's Encrypt) certificates.
 type TLSProbe struct {
 	Status      ProbeStatus
+	Kind        FailureKind // set when Status is StatusFail
 	Err         string
 	Duration    time.Duration
+	Version     string // negotiated protocol, e.g. "TLS 1.3"
+	CipherSuite string
 	CertSubject string
 	CertIssuer  string
 }
@@ -293,7 +302,7 @@ func probeDNS(ctx context.Context, target string, isHost bool, timeout time.Dura
 	addrs, err := net.DefaultResolver.LookupHost(dialCtx, target)
 	elapsed := time.Since(start)
 	if err != nil {
-		return DNSProbe{Status: StatusFail, Err: err.Error(), Duration: elapsed}
+		return DNSProbe{Status: StatusFail, Kind: classifyDNSErr(err), Err: err.Error(), Duration: elapsed}
 	}
 	return DNSProbe{Status: StatusOK, Addresses: addrs, Duration: elapsed}
 }
@@ -310,11 +319,11 @@ func probePort(ctx context.Context, target string, port int, isHost bool, opts C
 	conn, err := dialer.DialContext(dialCtx, "tcp", address)
 	elapsed := time.Since(start)
 	if err != nil {
-		return TCPProbe{Port: port, Status: StatusFail, Err: err.Error(), Duration: elapsed}
+		return TCPProbe{Port: port, Status: StatusFail, Kind: classifyTCPErr(err), Err: err.Error(), Duration: elapsed}
 	}
 	defer conn.Close()
 
-	probe := TCPProbe{Port: port, Status: StatusOK, Duration: elapsed}
+	probe := TCPProbe{Port: port, Status: StatusOK, Duration: elapsed, RemoteIP: remoteIP(conn)}
 
 	if tlsSet[port] {
 		if isHost {
@@ -342,11 +351,22 @@ func handshakeTLS(parent context.Context, conn net.Conn, host string, opts Check
 	err := tlsConn.HandshakeContext(ctx)
 	elapsed := time.Since(start)
 	if err != nil {
-		return &TLSProbe{Status: StatusFail, Err: classifyTLSErr(err), Duration: elapsed}
+		probe := &TLSProbe{Status: StatusFail, Kind: tlsFailureKind(err), Err: classifyTLSErr(err), Duration: elapsed}
+		if cert := rejectedCert(err); cert != nil {
+			probe.CertSubject = certSubject(cert)
+			probe.CertIssuer = cert.Issuer.CommonName
+		}
+		return probe
 	}
 
-	probe := &TLSProbe{Status: StatusOK, Duration: elapsed}
-	if certs := tlsConn.ConnectionState().PeerCertificates; len(certs) > 0 {
+	state := tlsConn.ConnectionState()
+	probe := &TLSProbe{
+		Status:      StatusOK,
+		Duration:    elapsed,
+		Version:     tls.VersionName(state.Version),
+		CipherSuite: tls.CipherSuiteName(state.CipherSuite),
+	}
+	if certs := state.PeerCertificates; len(certs) > 0 {
 		probe.CertSubject = certSubject(certs[0])
 		probe.CertIssuer = certs[0].Issuer.CommonName
 	}
@@ -387,11 +407,40 @@ func classifyTLSErr(err error) string {
 		return fmt.Sprintf("certificate hostname mismatch: %s", err)
 	case errors.As(err, &certBad):
 		return fmt.Sprintf("certificate invalid: %s", err)
-	case errors.Is(err, context.DeadlineExceeded), strings.Contains(err.Error(), "i/o timeout"):
-		return "TLS handshake timed out"
+	case isTimeout(err):
+		return "TLS handshake timed out: no reply from the server after the TLS request was sent"
 	default:
 		return err.Error()
 	}
+}
+
+// rejectedCert returns the certificate an untrusted-CA or hostname error was
+// raised for, so the report can show who issued it (an inspection CA, say).
+func rejectedCert(err error) *x509.Certificate {
+	var (
+		unknownCA  x509.UnknownAuthorityError
+		hostnameMM x509.HostnameError
+	)
+	switch {
+	case errors.As(err, &unknownCA):
+		return unknownCA.Cert
+	case errors.As(err, &hostnameMM):
+		return hostnameMM.Certificate
+	default:
+		return nil
+	}
+}
+
+func remoteIP(conn net.Conn) string {
+	addr := conn.RemoteAddr()
+	if addr == nil {
+		return ""
+	}
+	host, _, err := net.SplitHostPort(addr.String())
+	if err != nil {
+		return addr.String()
+	}
+	return host
 }
 
 func isHostname(s string) bool {
