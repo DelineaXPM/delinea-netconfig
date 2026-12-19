@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- Upgrade `golang.org/x/text` from v0.18.0 to v0.41.0. This fixes CVE-2026-56851 and CVE-2026-56852, two denial-of-service issues.
+
+### Changed
+- Go 1.25 is now the minimum version for building from source, as required by the fixed `golang.org/x/text`. CI tests on Go 1.25 and 1.26.
+
 ## [1.9.1] - 2026-05-15
 
 ### Fixed

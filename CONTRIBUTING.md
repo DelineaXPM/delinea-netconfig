@@ -2,7 +2,7 @@
 
 ## Prerequisites
 
-- Go 1.23 or later
+- Go 1.25 or later
 - Make (optional, for Makefile targets)
 
 ## Building
@@ -114,7 +114,7 @@ Update `CHANGELOG.md` for every meaningful change under `[Unreleased]`. Follow [
 
 GitHub Actions runs on every push and PR to `main`:
 
-- Unit tests with race detection (Go 1.23 and 1.24)
+- Unit tests with race detection (Go 1.25 and 1.26)
 - Integration tests (golden file comparison)
 - golangci-lint
 - Multi-platform builds (Linux, macOS, Windows)
