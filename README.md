@@ -1,7 +1,7 @@
 # Delinea Network Requirements Converter
 
 [![CI](https://github.com/DelineaXPM/delinea-netconfig/workflows/CI/badge.svg)](https://github.com/DelineaXPM/delinea-netconfig/actions)
-[![Go Version](https://img.shields.io/badge/Go-1.23%2B-blue.svg)](https://go.dev)
+[![Go Version](https://img.shields.io/badge/Go-1.25%2B-blue.svg)](https://go.dev)
 [![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
 Convert Delinea's Platform IP/CIDR network requirements JSON into firewall rules and infrastructure-as-code formats — via CLI or an interactive terminal UI.
